@@ -32,7 +32,7 @@
 "use strict";
 
 import { mkGui }                  from '../common/controls.js';
-import { onDrag, onDoubleTap }    from '../common/touch.js';
+import { canvasUV, onDrag, onDoubleTap }    from '../common/touch.js';
 import { makeRng }                from '../common/utils.js';
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -140,9 +140,7 @@ const params = {  // Global parameters
   // *displayed* size so it works after CSS scaling on mobile.
   ScaleXY: (clientX, clientY) => {
     const canvas = document.querySelector("#main-canvas");
-    const b = canvas.getBoundingClientRect();
-    const u = (clientX - b.left) / b.width;
-    const v = (clientY - b.top)  / b.height;
+    const [u, v] = canvasUV(canvas, {clientX, clientY});
     return [params.xm + u * (params.xM - params.xm),
             params.ym + v * (params.yM - params.ym)];
   },

@@ -1,13 +1,19 @@
 ////////////////////////////////////////////////////////////////////////////////
 // Parsing of URL params
 //
-//  defines: parse_arg(), parse_arg_str(), parse_arg_bool()
+//  defines: parse_arg(), parse_arg_int(), parse_arg_str(), parse_arg_bool()
 
 const args = new URLSearchParams(location.search);
 const help = { V: new Array(), S: new Array(), B: new Array() };
 function def_arg(v) { return v == undefined ? '?' : v; }
-function parse_arg(arg_value, default_value, min, max) {
-  let v = args.has(arg_value) ? parseFloat(args.get(arg_value)) : default_value;
+function parse_arg_int(key, fallback, min, max) {
+  return parse_arg(key, fallback, min, max, Number.isSafeInteger);
+}
+
+function parse_arg(arg_value, default_value, min, max, valid = Number.isFinite) {
+  const raw = args.get(arg_value)?.trim();
+  let v = raw ? Number(raw) : default_value;
+  if (!valid(v)) v = default_value;
   if (min != undefined) v = Math.max(v, min);
   if (max != undefined) v = Math.min(v, max);
   help.V.push(`${arg_value}`.padEnd(32) +

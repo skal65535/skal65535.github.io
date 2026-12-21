@@ -209,11 +209,11 @@ class AlgoOutput {
 
 const params = {
   // user-controlled params
-  image_name: Object.keys(kImages)[parse_arg('image', 0, 0, Object.keys(kImages).length - 1)],
+  image_name: Object.keys(kImages)[parse_arg_int('image', 0, 0, Object.keys(kImages).length - 1)],
   iters: parse_arg('iters', 6, 1, 8),
   zoom: parse_arg('zoom', 50, 1, 100),
   fancy_upscaler: !parse_arg_bool('no_fancy'),
-  algo: kAlgoNames[parse_arg('algo', 2, 0, 2)],
+  algo: kAlgoNames[parse_arg_int('algo', 2, 0, 2)],
   delta: parse_arg('delta', 1, 1, 8),
   gamma_aware: !parse_arg_bool('no_gamma'),
   gamma: parse_arg('gamma', 1.2, 0.25, 4.),

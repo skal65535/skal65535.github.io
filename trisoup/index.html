@@ -47,28 +47,15 @@
 <script type="module">
 "use strict";
 
-import { initGPU, createGPUBuffer, createUniformBuffer, createStorageBuffer,
-         createTexture, createBindGroup } from '../common/webgpu.js';
-import { mkGui }                          from '../common/controls.js';
-import { onPinch }                        from '../common/touch.js';
+import { meshViewer, updateCamera } from '../common/mesh_viewer.js';
+import { mkGui } from '../common/controls.js';
 
-////////////////////////////////////////////////////////////////////////////////
-
-const canvas = document.querySelector("#main-canvas");
-const ctx = canvas.getContext("webgpu");
-
-// The mesh data files (room.js, garden.js) are classic scripts that set
-// implicit globals `MeshVtx` / `MeshTris` / `MeshColors`. From inside this
-// ES module we have to reach them via `window.*`.
-
-////////////////////////////////////////////////////////////////////////////////
-// Params
+const canvas = document.querySelector('#main-canvas');
+const meshes = ['./room.bin', './garden.bin'];
 
 const params = {
-  method: 0, // parse_arg('method', 2, 0, 2),   // BVH method: 0 = triangle list, 1 = AA-BVH, 2 = bbox + AA-BVH
-  mesh: parse_arg('mesh', 1, 0, 1),
-  mesh_script: 0,
-  script: null,
+  method: 0,
+  mesh: parse_arg_int('mesh', 1, 0, meshes.length - 1),
   sigma: parse_arg('sigma', 0.001, 0.001, 10.),
   use_barycentric: parse_arg_bool('barycentric'),
   use_length: parse_arg_bool('length'),
@@ -84,7 +71,6 @@ const params = {
     zfar: parse_arg('zfar', 100.),
     auto_rotate: !parse_arg_bool("no-rotate"),
   },
-  mouse: {on:false, x:0., y:0.},
 
   no_gui: parse_arg_bool('no-gui'),
 };
@@ -92,23 +78,17 @@ const params = {
 ////////////////////////////////////////////////////////////////////////////////
 // GUI setup
 
-const GUI_change = async () => { await init(); }  // parameter changed
-const param_change = () => { create_visu_pipeline0(render); }
-
-const GUI_init = () => {
-  canvas.width  = parse_arg("w", innerWidth * .9);
-  canvas.height = parse_arg("h", innerHeight * .8);
-
+function GUI_init({ render, select, rebuild }) {
   if (params.no_gui) {
     params.gui = undefined;
     return;
   }
   params.gui = mkGui(document.getElementById('gui-container'), { title: 'Triangle Splats' });
   params.gui.add(params, 'mesh', {'Room': 0, 'Garden': 1 })
-                                                .name('mesh').onChange(async () => { await set_mesh(); });
+                                                .name('mesh').onChange(select);
   params.gui.add(params, 'sigma', .001, 5., .001).name('sigma');
-  params.gui.add(params, 'use_barycentric')     .name('use barycentric coord').onChange(param_change);
-  params.gui.add(params, 'use_length')          .name('use length')           .onChange(param_change);
+  params.gui.add(params, 'use_barycentric')     .name('use barycentric coord').onChange(rebuild);
+  params.gui.add(params, 'use_length')          .name('use length')           .onChange(rebuild);
 
   const cam = params.gui.addFolder('camera / visu', { collapsed: true });
   cam.add(params.cam, 'fov',         5.,  180.,  5.)    .name('fov');
@@ -119,92 +99,6 @@ const GUI_init = () => {
 
   params.gui.add(render, 'txt_info2').name('faces') .listen().disable();
   params.gui.add(render, 'txt_info3').name('points').listen().disable();
-}
-
-////////////////////////////////////////////////////////////////////////////////
-// event handling
-
-const active_ptrs = new Set();
-window.addEventListener('pointermove', (event) => {
-  if (event.target != canvas) return;
-  event.preventDefault();
-  const bounds = canvas.getBoundingClientRect();
-  const mouse_x = (event.clientX - bounds.left) / canvas.width;
-  const mouse_y = (event.clientY -  bounds.top) / canvas.height;
-  if (params.mouse.on && active_ptrs.size < 2) {   // don't rotate while pinching
-    params.cam.phi   -= (params.mouse.y - mouse_y) * 140.;
-    params.cam.theta += (params.mouse.x - mouse_x) * 140.;
-  }
-  params.mouse.x = mouse_x;
-  params.mouse.y = mouse_y;
-}, false);
-window.addEventListener('pointerdown', (event) => {
-  if (event.target == canvas) { params.mouse.on = true; active_ptrs.add(event.pointerId); }
-});
-window.addEventListener('pointerup', (event) => {
-  params.mouse.on = false; active_ptrs.delete(event.pointerId);
-});
-window.addEventListener('pointercancel', (event) => {
-  params.mouse.on = false; active_ptrs.delete(event.pointerId);
-});
-window.addEventListener('wheel', (event) => {
-  if (event.target != canvas) return;
-  event.preventDefault();
-  params.cam.radius *= (event.deltaY > 0.) ? 1.05 : 1. / 1.05;
-}, { passive: false });
-
-// Two-finger pinch to zoom on touch screens (mirrors the wheel zoom above).
-let pinch_r0 = 0, pinching = false;
-onPinch(canvas, ({ scale }) => {
-  if (!pinching) { pinching = true; pinch_r0 = params.cam.radius; }
-  params.cam.radius = Math.min(100., Math.max(0.0001, pinch_r0 / scale));
-});
-canvas.addEventListener('pointerup',     () => { pinching = false; });
-canvas.addEventListener('pointercancel', () => { pinching = false; });
-
-window.addEventListener("resize", (e) => {
-  canvas.width  = innerWidth  * .9;
-  canvas.height = innerHeight * .8;
-  do_resize();
-});
-
-function do_resize() {
-  if (!render.device) return;
-  init_buffers(render);
-  if (render.ok) create_pipelines(render);   // wait until mesh buffers exist
-}
-
-////////////////////////////////////////////////////////////////////////////////
-////// WebGPU init //////
-
-function Oops(e) {
-  document.body.innerHTML = `Oops! <pre>${e}</pre>`;
-  throw Error(e);
-}
-
-const GPU_init = async () => {
-  let gpu;
-  try { gpu = await initGPU(null); } catch (e) { Oops(e.message); }
-  render.device = gpu.device;
-  render.textureFormat = gpu.format;
-  console.log("WebGPU Device acquired.");
-
-  function onDeviceError(event) {
-    console.log("Something bad happened! Error type:", event.error.constructor.name);
-    console.log("Error message:", event.error.message);
-    if (render.device != undefined) {
-      render.device.destroy();
-      render.device = undefined;
-    }
-    stop_animation();
-    Oops("Error caught while constructing the WebGPU device. See console.");
-  }
-  render.device.addEventListener('uncapturederror', onDeviceError);
-
-  ctx.configure({device: render.device,
-                 format: render.textureFormat,
-                 usage: GPUTextureUsage.OUTPUT_ATTACHMENT,
-                 alphaMode: 'premultiplied', });
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -378,118 +272,8 @@ function create_pipelines(render) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// Create the data buffers
-
-async function init_buffers(render) {
-  if (render.device == null) return;
-
-  // Create uniforms buffer
-  render.GPU.uniforms = createUniformBuffer(render.device, 60 * 4);
-
-  // depth texture
-  render.GPU.depth_texture = createTexture(
-      render.device, canvas.width, canvas.height, 'depth24plus',
-      GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-      1, 'depth');
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-function FillBoxes(boxes, s, e, tris, vtx) {
-  if (s == e) return;
-  boxes[6 * s + 0] = boxes[6 * s + 1] = boxes[6 * s + 2] = +1e38;  // mins
-  boxes[6 * s + 3] = boxes[6 * s + 4] = boxes[6 * s + 5] = -1e38;  // maxs
-  for (let i = 0; i < 3 * 6; ++i) {  // 18 vtx
-    const v = 3 * tris[s * 6 * 3 + i];
-    for (let j = 0; j < 3; ++j) {
-      boxes[6 * s + 0 + j] = Math.min(boxes[6 * s + 0 + j], vtx[v + j]);
-      boxes[6 * s + 3 + j] = Math.max(boxes[6 * s + 3 + j], vtx[v + j]);
-    }
-  }
-  s += 1;
-  if (s == e) return;
-  const split = (e + s) >> 1;
-  FillBoxes(boxes, s, split, tris, vtx);
-  FillBoxes(boxes, split, e, tris, vtx);
-}
-
-function ComputeBoxes(tris, vtx) {
-  const nb_tris = tris.length / 3;
-  const size = nb_tris / 6;  // 6 triangles to form a box
-  const boxes = new Float32Array(size * 6);  // each box = six f32
-  FillBoxes(boxes, 0, size, tris, vtx);
-  return boxes;
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-async function init_script(name) {
-  const head = document.getElementsByTagName('head')[0];
-  if (params.script != null) {
-    head.removeChild(params.script);
-    params.script = null;
-  }
-  render.ok = false;
-  params.script = document.createElement('script');
-  console.log(`mesh to load: ${name}`);
-  return new Promise((resolve, reject) => {
-    params.script.onload = function() {
-      const tris   = window.MeshTris;
-      const vtx    = window.MeshVtx;
-      const colors = window.MeshColors;
-      render.nb_tris   = Math.floor(tris.length / 3);
-      render.GPU.tris  = createGPUBuffer(render.device, tris,   GPUBufferUsage.INDEX);
-      render.GPU.colors = createGPUBuffer(render.device, colors, GPUBufferUsage.VERTEX);
-
-      render.nb_vtx = Math.floor(vtx.length / 3);
-      render.GPU.vtx = createGPUBuffer(render.device, vtx, GPUBufferUsage.VERTEX);
-
-      render.txt_info2 = `${render.nb_tris}`;
-      render.txt_info3 = `${render.nb_vtx}`;
-
-      create_pipelines(render);
-      render.ok = true;
-      window.MeshVtx = null;
-      window.MeshTris = null;
-      window.MeshColors = null;
-      resolve();
-    };
-    params.script.onerror = () => reject(new Error(`Failed to load ${name}`));
-    params.script.src = name;
-    head.appendChild(params.script);
-  });
-}
-
-async function set_mesh() {
-  const kMeshes = ['./room.js', './garden.js',];
-  await init_script(kMeshes[params.mesh]);
-}
-
-////////////////////////////////////////////////////////////////////////////////
-// uniforms
-
 function transmit_frame_params(render) {
-  const aspect = canvas.width / canvas.height;
-  render.frame.fx = 1. / Math.tan(params.cam.fov * Math.PI / 360.);
-  render.frame.fy = aspect * render.frame.fx;
-  render.frame.proj = perspective(render.frame.fx, render.frame.fy,
-                                  params.cam.znear, params.cam.zfar);
-  const theta = params.cam.theta * Math.PI / 180.;
-  const phi = params.cam.phi * Math.PI / 180.;
-  render.frame.view = look_at(
-      [ params.cam.radius * Math.cos(theta) * Math.cos(phi),
-        params.cam.radius *                   Math.sin(phi),
-        params.cam.radius * Math.sin(theta) * Math.cos(phi), ],
-      [0., 0., 0.], [0., 1., 0.]);
-
-  const ltheta = render.time_stamp * 0.0005;
-  const light = normalize([Math.cos(ltheta) * .5, 1., Math.sin(ltheta) * .4]);
-  const light_dir = new Float32Array(light, 1.);
-//  const light_dir = new Float32Array(normalize([1., 1., 1.]), 1.);
-  // transmit
-  render.device.queue.writeBuffer(render.GPU.uniforms,  0 * 4, render.frame.view);
-  render.device.queue.writeBuffer(render.GPU.uniforms, 16 * 4, inverse(render.frame.view));
-  render.device.queue.writeBuffer(render.GPU.uniforms, 32 * 4, render.frame.proj);
+  updateCamera(render, canvas, params.cam);
   const what = (params.use_barycentric ? 1. : 0.)
              + (params.use_length ? 2. : 0.);
   render.device.queue.writeBuffer(render.GPU.uniforms, 48 * 4,
@@ -498,116 +282,21 @@ function transmit_frame_params(render) {
                          1. / render.frame.fx, 1. / render.frame.fy,
                          params.sigma, what,
                        ]));
-  render.device.queue.writeBuffer(render.GPU.uniforms, 56 * 4, light_dir);
-}
-
-////////////////////////////////////////////////////////////////////////////////
-// Animation loop
-
-async function frame() {
-  const time_stamp = performance.now();
-  if (render.time_stamp) {
-    const delta_t = time_stamp - render.time_stamp;
-    if (delta_t > 1.) {
-      const new_fps = 1000. / delta_t;
-      render.fps = Math.round(render.fps * 0.8 + new_fps * 0.2);
-    }
-  }
-  document.getElementById('fps').innerText = render.fps.toFixed(1) + ' fps';
-  render.time_stamp = time_stamp;
-
-  render.loop_id = requestAnimationFrame(frame);
-  if (!render.ok) return;
-  const encoder = render.device.createCommandEncoder();
-  transmit_frame_params(render);
-  const render_pass = encoder.beginRenderPass({
-      colorAttachments: [
-        { view: ctx.getCurrentTexture().createView(),
-          clearValue: {r:0., g:0., b:0., a:0.},
-          loadOp: 'clear', storeOp: 'store', },
-      ],
-      depthStencilAttachment: {
-        view: render.GPU.depth_texture.createView(),
-        depthClearValue: 0.0,
-        depthLoadOp: 'clear', depthStoreOp: 'store', },
-  });
-  render_pass.setPipeline(render.visu_pipeline);
-  render_pass.setBindGroup(0, render.visu_bind_group);
-  if (params.method == 0) {
-    render_pass.draw(3, render.nb_tris);
-  } else {
-    render_pass.draw(3);
-  }
-  render_pass.end();
-
-  render.device.queue.submit([encoder.finish()]);
-  if (params.cam.auto_rotate) params.cam.theta -= 0.07;
-}
-
-function stop_animation() {
-  if (render.loop_id != undefined) {
-    cancelAnimationFrame(render.loop_id);
-    render.loop_id = undefined;
-  }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
-var render = {  /* Run-time data: device, uniforms, pipeline... */
-  device: undefined,
-  textureFormat: undefined,
-
-  nb_tris:     0,   // final number of tris
-  nb_vtx:      0,   // final number of vtx
-  ok: false,
-
-  GPU: {   // data sent to GPU
-    tris:         null,
-    vtx:          null,
-    uniforms:     null,
-  },
-
-  // per-frame params
-  frame: {
-    view: undefined,
-    proj: undefined,
-    fx: undefined,
-    fy: undefined,
-  },
-
-  // side info
-  txt_info2: "",
-  txt_info3: "",
-  time_stamp: undefined,
-  fps: 60.,
-  loop_id: undefined,  // id for animation loop
-};
-
-async function init() {
-  render.device || Oops("Initialization failed. Is WebGPU supported and " +
-                        "<a href='https://github.com/gpuweb/gpuweb/wiki/Implementation-Status'>enabled</a>?");
-  stop_animation();
-
-  init_buffers(render);
-  await set_mesh();
-
-  frame();    // start animation loop
-}
-
-async function main() {
-  try {
-    await GPU_init();
-    GUI_init();
-    await init();
-  } catch(e) { Oops(e); }
-}
-
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', main);
-} else {
-  main();
+canvas.width  = parse_arg_int("w", Math.floor(innerWidth * .9), 1);
+canvas.height = parse_arg_int("h", Math.floor(innerHeight * .8), 1);
+try {
+  const viewer = await meshViewer(canvas, params, meshes, create_pipelines,
+                                  transmit_frame_params);
+  GUI_init(viewer);
+  await viewer.select();
+} catch (error) {
+  canvas.before(error.message);
+  console.error(error);
 }
 </script>
-
 </body>
 </html>

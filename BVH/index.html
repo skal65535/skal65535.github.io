@@ -47,27 +47,15 @@
 <script type="module">
 "use strict";
 
-import { initGPU, createGPUBuffer, createUniformBuffer, createStorageBuffer,
-         createTexture, createBindGroup } from '../common/webgpu.js';
-import { mkGui }                          from '../common/controls.js';
+import { meshViewer, updateCamera } from '../common/mesh_viewer.js';
+import { mkGui } from '../common/controls.js';
 
-////////////////////////////////////////////////////////////////////////////////
-
-const canvas = document.querySelector("#main-canvas");
-const ctx = canvas.getContext("webgpu");
-
-// The mesh data files (dragon.js, bunny.js, …) are classic scripts that set
-// the implicit globals `MeshVtx` and `MeshTris`. From inside this ES module
-// we have to reach them via `window.*`, not local bindings.
-
-////////////////////////////////////////////////////////////////////////////////
-// Params
+const canvas = document.querySelector('#main-canvas');
+const meshes = ['./dragon.bin', './bunny.bin', './teddy.bin', './tyranosaurus.bin', './armadillo.bin', './cruiser.bin'];
 
 const params = {
-  method: parse_arg('method', 2, 0, 2),   // BVH method: 0 = triangle list, 1 = AA-BVH, 2 = bbox + AA-BVH
-  mesh: parse_arg('mesh', 0, 0, 5),
-  mesh_script: 0,
-  script: null,
+  method: parse_arg_int('method', 2, 0, 2),   // BVH method: 0 = triangle list, 1 = AA-BVH, 2 = bbox + AA-BVH
+  mesh: parse_arg_int('mesh', 0, 0, meshes.length - 1),
 
   show_mesh: !parse_arg_bool('no-mesh'),
   show_boxes: !parse_arg_bool('no-boxes'),
@@ -85,7 +73,6 @@ const params = {
     zfar: parse_arg('zfar', 100.),
     auto_rotate: !parse_arg_bool("no-rotate"),
   },
-  mouse: {on:false, x:0., y:0.},
 
   no_gui: parse_arg_bool('no-gui'),
 };
@@ -93,26 +80,21 @@ const params = {
 ////////////////////////////////////////////////////////////////////////////////
 // GUI setup
 
-const GUI_change = async () => { await init(); }  // parameter changed
-
-const GUI_init = () => {
-  canvas.width  = parse_arg("w", innerWidth * .9);
-  canvas.height = parse_arg("h", innerHeight * .8);
-
+function GUI_init({ render, select, rebuild }) {
   if (params.no_gui) {
     params.gui = undefined;
     return;
   }
   params.gui = mkGui(document.getElementById('gui-container'), { title: 'BVH' });
   params.gui.add(params, 'method', {'none (triangle-list)': 0, 'BVH': 1, 'Optimized BVH': 2})
-                .name('method').onChange(GUI_change);
+                .name('method').onChange(rebuild);
   params.gui.add(params, 'mesh', {'Dragon': 0, 'Bunny': 1, 'Teddy': 2,
                                   'Tyranosaurus': 3, 'Armadillo': 4, 'Cruiser': 5})
-                .name('mesh').onChange(async () => { await set_mesh(); });
-  params.gui.add(params, 'show_mesh')               .name('show mesh')      .onChange(GUI_change);
-  params.gui.add(params, 'show_boxes')              .name('bounding boxes') .onChange(GUI_change);
-  params.gui.add(params, 'shadows')                 .name('compute shadows').onChange(GUI_change);
-  params.gui.add(params, 'leaf_size', 6., 960., 6.) .name('leaf size')      .onChange(GUI_change);
+                .name('mesh').onChange(select);
+  params.gui.add(params, 'show_mesh')               .name('show mesh');
+  params.gui.add(params, 'show_boxes')              .name('bounding boxes');
+  params.gui.add(params, 'shadows')                 .name('compute shadows');
+  params.gui.add(params, 'leaf_size', 6., 960., 6.) .name('leaf size');
 
   const cam = params.gui.addFolder('camera / visu', { collapsed: true });
   cam.add(params.cam, 'fov',         5.,  180.,  5.)   .name('fov');
@@ -120,79 +102,6 @@ const GUI_init = () => {
   cam.add(params.cam, 'theta',       0.,  360.,  1.)   .name('theta');
   cam.add(params.cam, 'phi',        -180., 180., 1.)   .name('phi');
   cam.add(params.cam, 'auto_rotate')                   .name('auto rotate');
-}
-
-////////////////////////////////////////////////////////////////////////////////
-// event handling
-
-window.addEventListener('pointermove', (event) => {
-  if (event.target != canvas) return;
-  event.preventDefault();
-  const bounds = canvas.getBoundingClientRect();
-  const mouse_x = (event.clientX - bounds.left) / canvas.width;
-  const mouse_y = (event.clientY -  bounds.top) / canvas.height;
-  if (params.mouse.on) {
-    params.cam.phi   -= (params.mouse.y - mouse_y) * 140.;
-    params.cam.theta += (params.mouse.x - mouse_x) * 140.;
-  }
-  params.mouse.x = mouse_x;
-  params.mouse.y = mouse_y;
-}, false);
-window.addEventListener('pointerdown', (event) => {
-  if (event.target == canvas) params.mouse.on = true;
-});
-window.addEventListener('pointerup', (event) => {
-  params.mouse.on = false;
-});
-window.addEventListener('wheel', (event) => {
-  if (event.target != canvas) return;
-  event.preventDefault();
-  params.cam.radius *= (event.deltaY > 0.) ? 1.05 : 1. / 1.05;
-}, { passive: false });
-
-window.addEventListener("resize", (e) => {
-  canvas.width  = innerWidth  * .9;
-  canvas.height = innerHeight * .8;
-  do_resize();
-});
-
-function do_resize() {
-  if (!render.device) return;            // GPU not ready yet
-  init_buffers(render);
-  if (render.ok) create_pipelines(render);   // wait until mesh buffers exist
-}
-
-////////////////////////////////////////////////////////////////////////////////
-////// WebGPU init //////
-
-function Oops(e) {
-  document.body.innerHTML = `Oops! <pre>${e}</pre>`;
-  throw Error(e);
-}
-
-const GPU_init = async () => {
-  let gpu;
-  try { gpu = await initGPU(null); } catch (e) { Oops(e.message); }
-  render.device = gpu.device;
-  render.textureFormat = gpu.format;
-  console.log("WebGPU Device acquired.");
-
-  function onDeviceError(event) {
-    console.log("Something bad happened! Error type:", event.error.constructor.name);
-    console.log("Error message:", event.error.message);
-    if (render.device != undefined) {
-      render.device.destroy();
-      render.device = undefined;
-    }
-    stop_animation();
-    Oops("Error caught while constructing the WebGPU device. See console.");
-  }
-  render.device.addEventListener('uncapturederror', onDeviceError);
-
-  ctx.configure({device: render.device,
-                 format: render.textureFormat,
-                 usage: GPUTextureUsage.OUTPUT_ATTACHMENT,
-                 alphaMode: 'premultiplied', });
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -573,23 +482,6 @@ function create_pipelines(render) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// Create the data buffers
-
-async function init_buffers(render) {
-  if (render.device == null) return;
-
-  // Create uniforms buffer
-  render.GPU.uniforms = createUniformBuffer(render.device, 68 * 4);
-
-  // depth texture
-  render.GPU.depth_texture = createTexture(
-      render.device, canvas.width, canvas.height, 'depth24plus',
-      GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-      1, 'depth');
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
 function FillBoxes(boxes, s, e, tris, vtx) {
   if (s == e) return;
   boxes[6 * s + 0] = boxes[6 * s + 1] = boxes[6 * s + 2] = +1e38;  // mins
@@ -618,84 +510,14 @@ function ComputeBoxes(tris, vtx) {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-async function init_script(name) {
-  const head = document.getElementsByTagName('head')[0];
-  if (params.script != null) {
-    head.removeChild(params.script);
-    params.script = null;
-  }
-  render.ok = false;
-  params.script = document.createElement('script');
-  console.log(`mesh to load: ${name}`);
-  // Return a promise that resolves once the script has loaded AND its
-  // bookkeeping (buffer creation, pipelines) has run, so callers that
-  // `await` us see the mesh actually ready.
-  return new Promise((resolve, reject) => {
-    params.script.onload = function() {
-      const tris = window.MeshTris, vtx = window.MeshVtx;
-      render.nb_tris = Math.floor(tris.length / 3);
-      render.GPU.tris = createGPUBuffer(render.device, tris, GPUBufferUsage.INDEX);
-
-      render.nb_vtx = Math.floor(vtx.length / 3);
-      render.GPU.vtx = createGPUBuffer(render.device, vtx, GPUBufferUsage.VERTEX);
-
-      const bboxes = ComputeBoxes(tris, vtx);
-      render.nb_bbox = bboxes.length / 6;
-      render.GPU.bbox = createGPUBuffer(render.device, bboxes, GPUBufferUsage.VERTEX);
-
-      render.txt_info2 = `${render.nb_tris}`;
-      render.txt_info3 = `${render.nb_vtx}`;
-
-      create_pipelines(render);
-      render.ok = true;
-      window.MeshVtx = null;
-      window.MeshTris = null;
-      resolve();
-    };
-    params.script.onerror = () => reject(new Error(`Failed to load ${name}`));
-    params.script.src = name;
-    head.appendChild(params.script);
-  });
-}
-
-async function set_mesh() {
-  const kMeshes = ['./dragon.js', './bunny.js', './teddy.js',
-                   './tyranosaurus.js', './armadillo.js', './cruiser.js'];
-  await init_script(kMeshes[params.mesh]);
-}
-
-////////////////////////////////////////////////////////////////////////////////
-// uniforms
-
 function transmit_frame_params(render) {
-  const aspect = canvas.width / canvas.height;
-  render.frame.fx = 1. / Math.tan(params.cam.fov * Math.PI / 360.);
-  render.frame.fy = aspect * render.frame.fx;
-  render.frame.proj = perspective(render.frame.fx, render.frame.fy,
-                                  params.cam.znear, params.cam.zfar);
-  const theta = params.cam.theta * Math.PI / 180.;
-  const phi = params.cam.phi * Math.PI / 180.;
-  render.frame.view = look_at(
-      [ params.cam.radius * Math.cos(theta) * Math.cos(phi),
-        params.cam.radius *                   Math.sin(phi),
-        params.cam.radius * Math.sin(theta) * Math.cos(phi), ],
-      [0., 0., 0.], [0., 1., 0.]);
-
-  const ltheta = render.time_stamp * 0.0005;
-  const light = normalize([Math.cos(ltheta) * .5, 1., Math.sin(ltheta) * .4]);
-  const light_dir = new Float32Array(light, 1.);
-//  const light_dir = new Float32Array(normalize([1., 1., 1.]), 1.);
-  // transmit
-  render.device.queue.writeBuffer(render.GPU.uniforms,  0 * 4, render.frame.view);
-  render.device.queue.writeBuffer(render.GPU.uniforms, 16 * 4, inverse(render.frame.view));
-  render.device.queue.writeBuffer(render.GPU.uniforms, 32 * 4, render.frame.proj);
+  updateCamera(render, canvas, params.cam);
   render.device.queue.writeBuffer(render.GPU.uniforms, 48 * 4,
       new Float32Array([ render.nb_tris, render.nb_vtx,
                          canvas.width, render.frame.fy / render.frame.fx,
                          1. / render.frame.fx, 1. / render.frame.fy,
                          0., 0.,
                        ]));
-  render.device.queue.writeBuffer(render.GPU.uniforms, 56 * 4, light_dir);
   const what = (params.show_mesh ? 1 : 0) |
                (params.show_boxes ? 2 : 0) |
                (params.shadows ? 4 : 0);
@@ -705,113 +527,18 @@ function transmit_frame_params(render) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// Animation loop
 
-async function frame() {
-  const time_stamp = performance.now();
-  if (render.time_stamp) {
-    const delta_t = time_stamp - render.time_stamp;
-    if (delta_t > 1.) {
-      const new_fps = 1000. / delta_t;
-      render.fps = Math.round(render.fps * 0.8 + new_fps * 0.2);
-    }
-  }
-  render.txt_info = render.fps.toFixed(1) + " fps";
-  render.time_stamp = time_stamp;
-
-  render.loop_id = requestAnimationFrame(frame);
-  if (!render.ok) return;
-  const encoder = render.device.createCommandEncoder();
-  transmit_frame_params(render);
-  const render_pass = encoder.beginRenderPass({
-      colorAttachments: [
-        { view: ctx.getCurrentTexture().createView(),
-          clearValue: {r:0., g:0., b:0., a:0.},
-          loadOp: 'clear', storeOp: 'store', },
-      ],
-      depthStencilAttachment: {
-        view: render.GPU.depth_texture.createView(),
-        depthClearValue: 0.0,
-        depthLoadOp: 'clear', depthStoreOp: 'store', },
-  });
-  render_pass.setPipeline(render.visu_pipeline);
-  render_pass.setBindGroup(0, render.visu_bind_group);
-  if (params.method == 0) {
-    render_pass.draw(3, render.nb_tris);
-  } else {
-    render_pass.draw(3);
-  }
-  render_pass.end();
-
-  render.device.queue.submit([encoder.finish()]);
-  if (params.cam.auto_rotate) params.cam.theta -= 0.07;
-}
-
-function stop_animation() {
-  if (render.loop_id != undefined) {
-    cancelAnimationFrame(render.loop_id);
-    render.loop_id = undefined;
-  }
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-var render = {  /* Run-time data: device, uniforms, pipeline... */
-  device: undefined,
-  textureFormat: undefined,
-
-  nb_tris:     0,   // final number of tris
-  nb_vtx:      0,   // final number of vtx
-  ok: false,
-
-  GPU: {   // data sent to GPU
-    tris:         null,
-    vtx:          null,
-    uniforms:     null,
-  },
-
-  // per-frame params
-  frame: {
-    view: undefined,
-    proj: undefined,
-    fx: undefined,
-    fy: undefined,
-  },
-
-  // side info
-  txt_info: "",
-  txt_info2: "",
-  txt_info3: "",
-  time_stamp: undefined,
-  fps: 60.,
-  loop_id: undefined,  // id for animation loop
-};
-
-async function init() {
-  render.device || Oops("Initialization failed. Is WebGPU supported and " +
-                        "<a href='https://github.com/gpuweb/gpuweb/wiki/Implementation-Status'>enabled</a>?");
-  stop_animation();
-
-  init_buffers(render);
-  await set_mesh();
-
-  frame();    // start animation loop
-}
-
-async function main() {
-  try {
-    await GPU_init();
-    GUI_init();
-    await init();
-  } catch(e) { Oops(e); }
-}
-
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', main);
-} else {
-  main();
+canvas.width  = parse_arg_int("w", Math.floor(innerWidth * .9), 1);
+canvas.height = parse_arg_int("h", Math.floor(innerHeight * .8), 1);
+try {
+  const viewer = await meshViewer(canvas, params, meshes, create_pipelines,
+                                  transmit_frame_params, ComputeBoxes);
+  GUI_init(viewer);
+  await viewer.select();
+} catch (error) {
+  canvas.before(error.message);
+  console.error(error);
 }
 </script>
-
 </body>
 </html>
